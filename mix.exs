@@ -1,7 +1,7 @@
 defmodule Jellyfish.MixProject do
   use Mix.Project
 
-  @version "0.2.13"
+  @version "1.0.0"
 
   def project do
     [

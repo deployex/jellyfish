@@ -1,18 +1,18 @@
-# CHANGELOG (v0.2.x)
+# CHANGELOG (v1.0.x)
 
-## 0.2.13 🚀 (2026-11-25)
+## 1.0.0 🚀 (2026-11-29)
 
-### Backwards incompatible changes for 0.2.12
+### Backwards incompatible changes for 0.2.13
  * None
 
 ### Bug fixes
- * [`PULL-33`](https://github.com/deployex/jellyfish/pull/33) Remove the appups an earlier build left for the version being released
- * [`PULL-34`](https://github.com/deployex/jellyfish/pull/34) Upgrade a dependency from the version the previous release shipped
-
-### Enhancements
  * None
 
+### Enhancements
+ * Jellyfish is now 1.0.0: the appup generation API and CLI are stable and will follow semantic versioning going forward.
+
 # 🚀 Previous Releases
+ * [0.2.13 🚀 (2026-11-25)](https://github.com/deployex/jellyfish/blob/v0.2.13/CHANGELOG.md)
  * [0.2.12 🚀 (2026-11-24)](https://github.com/deployex/jellyfish/blob/v0.2.12/CHANGELOG.md)
  * [0.2.11 🚀 (2026-11-24)](https://github.com/deployex/jellyfish/blob/v0.2.11/CHANGELOG.md)
  * [0.2.10 🚀 (2026-11-24)](https://github.com/deployex/jellyfish/blob/v0.2.10/CHANGELOG.md)
