@@ -45,7 +45,7 @@ Add `jellyfish` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:jellyfish, "~> 0.2.0"}
+    {:jellyfish, "~> 1.0.0"}
   ]
 end
 ```
@@ -256,7 +256,7 @@ defmodule Myumbrella.MixProject do
 
   defp deps do
     [
-      {:jellyfish, "~> 0.2.0"}
+      {:jellyfish, "~> 1.0.0"}
     ]
   end
 end
@@ -314,7 +314,7 @@ defmodule Myumbrella.MixProject do
 
   defp deps do
     [
-      {:jellyfish, "~> 0.2.0"}
+      {:jellyfish, "~> 1.0.0"}
     ]
   end
 end
