@@ -19,9 +19,26 @@ defmodule Mix.Tasks.Compile.GenAppupTest.TransitiveFixtureProject do
   end
 end
 
+defmodule Mix.Tasks.Compile.GenAppupTest.RecipeProviderStub do
+  @moduledoc false
+
+  # Reads what to do from application env, set per-test, so one stub module
+  # can play every recipe provider in the describe block below.
+  @behaviour Jellyfish.Releases.RecipeProvider
+
+  @impl true
+  def fetch(app, v1, v2) do
+    case Application.fetch_env(:jellyfish, :test_recipe_provider_result) do
+      {:ok, fun} -> fun.(app, v1, v2)
+      :error -> :not_found
+    end
+  end
+end
+
 defmodule Mix.Tasks.Compile.GenAppupTest do
   use ExUnit.Case, async: false
 
+  alias Jellyfish.Releases.Override
   alias Mix.Tasks.Compile.GenAppup
 
   @app_name Mix.Project.config()[:app]
@@ -92,8 +109,11 @@ defmodule Mix.Tasks.Compile.GenAppupTest do
              "type" => "project",
              "from" => ^previous_version,
              "to" => ^version,
-             "format_version" => 1,
-             "generator" => generator
+             "format_version" => 2,
+             "generator" => generator,
+             "generation_method" => "static",
+             "override_file" => nil,
+             "appup_signed" => false
            } = jellyfish_json
 
     assert generator =~ ~r|^jellyfish/\d+\.\d+\.\d+|
@@ -134,10 +154,16 @@ defmodule Mix.Tasks.Compile.GenAppupTest do
       # With its comments, which say why it was written
       assert File.read!(ctx.generated) == override
 
-      assert %{"from" => "0.0.1", "to" => to} =
-               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+      assert %{
+               "from" => "0.0.1",
+               "to" => to,
+               "generation_method" => "override",
+               "override_file" => override_file,
+               "appup_signed" => false
+             } = "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
 
       assert to == ctx.version
+      assert override_file == Path.expand(path)
     end
 
     @tag :capture_log
@@ -194,6 +220,312 @@ defmodule Mix.Tasks.Compile.GenAppupTest do
                ~s|expected: [to: #{version}, upgrade_from: ["0.0.1"], downgrade_to: ["0.0.1"]]|
 
       assert message =~ ~s|got: [to: #{version}, upgrade_from: ["0.0.1"], downgrade_to: []]|
+    end
+  end
+
+  describe "with a signed override" do
+    setup do
+      version = Mix.Project.config()[:version]
+      seed_previous_release("0.0.1")
+
+      {public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      Application.put_env(:jellyfish, :trusted_signing_keys, [public_key])
+
+      on_exit(fn ->
+        Application.delete_env(:jellyfish, :trusted_signing_keys)
+        Application.delete_env(:jellyfish, :require_signed_overrides)
+      end)
+
+      %{
+        version: version,
+        generated: "rel/appups/#{@app_name}/0.0.1_to_#{version}.appup",
+        private_key: private_key
+      }
+    end
+
+    defp write_signed_override!(app, name, contents, private_key) do
+      path = write_override!(app, name, contents)
+      signature = :crypto.sign(:eddsa, :none, contents, [private_key, :ed25519])
+      File.write!(path <> ".sig", Base.encode64(signature))
+      path
+    end
+
+    test "uses an override whose signature verifies", ctx do
+      override = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      write_signed_override!(
+        @app_name,
+        "0.0.1_to_#{ctx.version}.appup",
+        override,
+        ctx.private_key
+      )
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"appup_signed" => true} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    @tag :capture_log
+    test "fails the build when the signature does not verify against any trusted key", ctx do
+      override = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      path = write_override!(@app_name, "0.0.1_to_#{ctx.version}.appup", override)
+      # Signed with a key nobody trusts
+      {_other_public, other_private} = :crypto.generate_key(:eddsa, :ed25519)
+      signature = :crypto.sign(:eddsa, :none, override, [other_private, :ed25519])
+      File.write!(path <> ".sig", Base.encode64(signature))
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "signature_verification_failed"
+      refute File.exists?(ctx.generated)
+    end
+
+    @tag :capture_log
+    test "fails the build when an override has no signature and one is required", ctx do
+      Application.put_env(:jellyfish, :require_signed_overrides, true)
+
+      write_override!(@app_name, "0.0.1_to_#{ctx.version}.appup", """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """)
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "missing_required_signature"
+      refute File.exists?(ctx.generated)
+    end
+
+    test "an unsigned override still works when signing is not required", ctx do
+      write_override!(@app_name, "0.0.1_to_#{ctx.version}.appup", """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"appup_signed" => false} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+  end
+
+  describe "with a recipe provider" do
+    setup do
+      version = Mix.Project.config()[:version]
+      seed_previous_release("0.0.1")
+
+      Application.put_env(
+        :jellyfish,
+        :recipe_provider,
+        Mix.Tasks.Compile.GenAppupTest.RecipeProviderStub
+      )
+
+      on_exit(fn ->
+        Application.delete_env(:jellyfish, :recipe_provider)
+        Application.delete_env(:jellyfish, :test_recipe_provider_result)
+        Application.delete_env(:jellyfish, :trusted_signing_keys)
+      end)
+
+      %{version: version, generated: "rel/appups/#{@app_name}/0.0.1_to_#{version}.appup"}
+    end
+
+    defp stub_recipe_provider(fun),
+      do: Application.put_env(:jellyfish, :test_recipe_provider_result, fun)
+
+    test "uses the appup a provider fetches, as an override", ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      stub_recipe_provider(fn app, v1, v2 ->
+        path = Override.local_path(app, v1, v2)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, recipe)
+        :ok
+      end)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert File.read!(ctx.generated) == recipe
+
+      assert %{"generation_method" => "override", "appup_signed" => false} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    test "falls back to generating an appup when the provider has nothing for this jump" do
+      stub_recipe_provider(fn _app, _v1, _v2 -> :not_found end)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"generation_method" => "static"} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    @tag :capture_log
+    test "fails the build when the provider errors instead of falling back", ctx do
+      stub_recipe_provider(fn _app, _v1, _v2 -> {:error, :network_down} end)
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "network_down"
+      refute File.exists?(ctx.generated)
+    end
+
+    test "verifies a signature the provider wrote alongside the recipe", ctx do
+      {public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      Application.put_env(:jellyfish, :trusted_signing_keys, [public_key])
+
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      stub_recipe_provider(fn app, v1, v2 ->
+        path = Override.local_path(app, v1, v2)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, recipe)
+        signature = :crypto.sign(:eddsa, :none, recipe, [private_key, :ed25519])
+        File.write!(path <> ".sig", Base.encode64(signature))
+        :ok
+      end)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"appup_signed" => true} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    @tag :capture_log
+    test "fails the build when the provider's signature does not verify", ctx do
+      {_public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      # Nobody trusts this key
+      Application.put_env(:jellyfish, :trusted_signing_keys, [])
+
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      stub_recipe_provider(fn app, v1, v2 ->
+        path = Override.local_path(app, v1, v2)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, recipe)
+        signature = :crypto.sign(:eddsa, :none, recipe, [private_key, :ed25519])
+        File.write!(path <> ".sig", Base.encode64(signature))
+        :ok
+      end)
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "signature_verification_failed"
+      refute File.exists?(ctx.generated)
+    end
+  end
+
+  describe "a recipe provider shipped by an optional dependency" do
+    # Models deployex_pro: a module that is not part of this project at all, compiled on
+    # its own and placed on the code path exactly as `mix deps.get` would lay out a real
+    # dependency's ebin - not a module defined inside this test file, the way
+    # RecipeProviderStub is above. A free user who never adds the dependency has nothing
+    # on the code path for Jellyfish to find, which is the point: :recipe_provider stays
+    # unset, fetch_recipe/3 never looks for the module, and the build is unaffected - every
+    # other describe block in this file already runs with no provider configured and no
+    # such dependency present, which is exactly that case.
+    @fake_dep_root Path.join(System.tmp_dir!(), "jellyfish_gen_appup_test_deployex_pro")
+
+    setup do
+      version = Mix.Project.config()[:version]
+      seed_previous_release("0.0.1")
+
+      ebin = Path.join(@fake_dep_root, "deployex_pro-1.0.0/ebin")
+      File.rm_rf!(@fake_dep_root)
+      File.mkdir_p!(ebin)
+
+      source_path = Path.join(@fake_dep_root, "recipe_provider.ex")
+
+      File.write!(source_path, """
+      defmodule DeployexPro.RecipeProvider do
+        @moduledoc false
+        @behaviour Jellyfish.Releases.RecipeProvider
+
+        @impl true
+        def fetch(app, v1, v2) do
+          case Application.fetch_env(:jellyfish, :test_recipe_provider_result) do
+            {:ok, fun} -> fun.(app, v1, v2)
+            :error -> :not_found
+          end
+        end
+      end
+      """)
+
+      [{module, bytecode}] = Code.compile_file(source_path)
+      File.write!(Path.join(ebin, "Elixir.DeployexPro.RecipeProvider.beam"), bytecode)
+
+      # Compiling just now also loaded it into this VM - unload it, so the only copy left
+      # is the one on disk, loaded from the dependency's own ebin like a real one would be.
+      :code.purge(module)
+      :code.delete(module)
+
+      ebin_path = String.to_charlist(ebin)
+      :code.add_patha(ebin_path)
+
+      on_exit(fn ->
+        :code.purge(module)
+        :code.delete(module)
+        :code.del_path(ebin_path)
+        File.rm_rf!(@fake_dep_root)
+        Application.delete_env(:jellyfish, :recipe_provider)
+        Application.delete_env(:jellyfish, :test_recipe_provider_result)
+      end)
+
+      %{
+        version: version,
+        generated: "rel/appups/#{@app_name}/0.0.1_to_#{version}.appup",
+        module: module
+      }
+    end
+
+    test "is called when configured, loaded fresh from the dependency's own ebin", ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      Application.put_env(:jellyfish, :test_recipe_provider_result, fn app, v1, v2 ->
+        path = Override.local_path(app, v1, v2)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, recipe)
+        :ok
+      end)
+
+      Application.put_env(:jellyfish, :recipe_provider, ctx.module)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+      assert File.read!(ctx.generated) == recipe
+
+      assert %{"generation_method" => "override", "override_file" => override_file} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+
+      assert override_file == Override.local_path(@app_name, "0.0.1", ctx.version)
+    end
+
+    test "a build that never configures it never calls the dependency at all", ctx do
+      # The dependency is on the code path (as it would be for a paying customer's
+      # build that just hasn't turned Pro features on), but :recipe_provider is unset -
+      # the same free-tier state as every other test in this file.
+      refute Application.get_env(:jellyfish, :recipe_provider)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"generation_method" => "static"} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+
+      loaded_modules = Enum.map(:code.all_loaded(), &elem(&1, 0))
+      refute ctx.module in loaded_modules
     end
   end
 
