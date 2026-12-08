@@ -48,6 +48,10 @@ defmodule Jellyfish.Releases.Override do
       config :jellyfish,
         trusted_signing_keys: [Base.decode16!("...", case: :lower)]
 
+  A key does not have to be configured by hand: when `:recipe_provider` (see below) is set
+  to a module that implements the optional `signing_keys/0` callback, those keys are
+  trusted too, in addition to any configured under `:trusted_signing_keys`.
+
   An override with no `.sig` file is used exactly as it always has been - nothing here
   changes unless a `.sig` file is actually present. To require every override to carry one,
   set:
@@ -189,7 +193,23 @@ defmodule Jellyfish.Releases.Override do
   defp require_signed_overrides?,
     do: Application.get_env(:jellyfish, :require_signed_overrides, false)
 
-  defp trusted_keys, do: Application.get_env(:jellyfish, :trusted_signing_keys, [])
+  defp trusted_keys do
+    Application.get_env(:jellyfish, :trusted_signing_keys, []) ++ provider_signing_keys()
+  end
+
+  defp provider_signing_keys do
+    case Application.get_env(:jellyfish, :recipe_provider) do
+      nil ->
+        []
+
+      provider ->
+        if Code.ensure_loaded?(provider) and function_exported?(provider, :signing_keys, 0) do
+          provider.signing_keys()
+        else
+          []
+        end
+    end
+  end
 
   defp versions(entries), do: Enum.map(entries, &version/1)
 

@@ -37,4 +37,18 @@ defmodule Jellyfish.Releases.RecipeProvider do
   """
   @callback fetch(app :: atom(), v1 :: String.t(), v2 :: String.t()) ::
               :ok | :not_found | {:error, term()}
+
+  @doc """
+  The public keys a recipe this provider fetches is expected to be signed with.
+
+  Optional - a provider that does not sign what it fetches can skip this entirely. When
+  it is implemented, `Jellyfish.Releases.Override` trusts these keys in addition to
+  whatever is configured under `:trusted_signing_keys`, so a team using a provider's
+  signed recipes does not also have to track and paste in its public key by hand, and
+  a key rotation on the provider's side takes effect the moment that provider itself is
+  upgraded - no config change needed on this end.
+  """
+  @callback signing_keys() :: [binary()]
+
+  @optional_callbacks signing_keys: 0
 end

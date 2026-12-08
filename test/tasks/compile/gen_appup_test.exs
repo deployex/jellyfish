@@ -527,6 +527,165 @@ defmodule Mix.Tasks.Compile.GenAppupTest do
       loaded_modules = Enum.map(:code.all_loaded(), &elem(&1, 0))
       refute ctx.module in loaded_modules
     end
+
+    @tag :capture_log
+    test "an override it fetches still needs :trusted_signing_keys, since this provider has no signing_keys/0",
+         ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      {_public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+      signature = :crypto.sign(:eddsa, :none, recipe, [private_key, :ed25519])
+
+      Application.put_env(:jellyfish, :test_recipe_provider_result, fn app, v1, v2 ->
+        path = Override.local_path(app, v1, v2)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, recipe)
+        File.write!(path <> ".sig", Base.encode64(signature))
+        :ok
+      end)
+
+      Application.put_env(:jellyfish, :recipe_provider, ctx.module)
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "signature_verification_failed"
+    end
+  end
+
+  describe "a recipe provider that also supplies signing keys" do
+    # Same technique as above, but this fake dependency implements the optional
+    # signing_keys/0 callback too, so Jellyfish can trust a recipe it fetches without
+    # the customer having to configure :trusted_signing_keys by hand at all.
+    @fake_dep_root Path.join(
+                     System.tmp_dir!(),
+                     "jellyfish_gen_appup_test_deployex_pro_signing"
+                   )
+
+    setup do
+      version = Mix.Project.config()[:version]
+      seed_previous_release("0.0.1")
+
+      {public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519)
+
+      ebin = Path.join(@fake_dep_root, "deployex_pro-1.0.0/ebin")
+      File.rm_rf!(@fake_dep_root)
+      File.mkdir_p!(ebin)
+
+      source_path = Path.join(@fake_dep_root, "signing_recipe_provider.ex")
+
+      File.write!(source_path, """
+      defmodule DeployexPro.SigningRecipeProvider do
+        @moduledoc false
+        @behaviour Jellyfish.Releases.RecipeProvider
+
+        @impl true
+        def fetch(app, v1, v2) do
+          case Application.fetch_env(:jellyfish, :test_recipe_provider_result) do
+            {:ok, fun} -> fun.(app, v1, v2)
+            :error -> :not_found
+          end
+        end
+
+        @impl true
+        def signing_keys, do: [Base.decode64!("#{Base.encode64(public_key)}")]
+      end
+      """)
+
+      [{module, bytecode}] = Code.compile_file(source_path)
+      File.write!(Path.join(ebin, "Elixir.DeployexPro.SigningRecipeProvider.beam"), bytecode)
+
+      :code.purge(module)
+      :code.delete(module)
+
+      ebin_path = String.to_charlist(ebin)
+      :code.add_patha(ebin_path)
+
+      Application.put_env(:jellyfish, :recipe_provider, module)
+
+      on_exit(fn ->
+        :code.purge(module)
+        :code.delete(module)
+        :code.del_path(ebin_path)
+        File.rm_rf!(@fake_dep_root)
+        Application.delete_env(:jellyfish, :recipe_provider)
+        Application.delete_env(:jellyfish, :test_recipe_provider_result)
+        Application.delete_env(:jellyfish, :trusted_signing_keys)
+      end)
+
+      %{
+        version: version,
+        generated: "rel/appups/#{@app_name}/0.0.1_to_#{version}.appup",
+        private_key: private_key
+      }
+    end
+
+    defp write_fetched_recipe!(path, recipe, private_key) do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, recipe)
+      signature = :crypto.sign(:eddsa, :none, recipe, [private_key, :ed25519])
+      File.write!(path <> ".sig", Base.encode64(signature))
+    end
+
+    test "trusts a signature made with the provider's key, with no :trusted_signing_keys configured",
+         ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      Application.put_env(:jellyfish, :test_recipe_provider_result, fn app, v1, v2 ->
+        write_fetched_recipe!(Override.local_path(app, v1, v2), recipe, ctx.private_key)
+        :ok
+      end)
+
+      refute Application.get_env(:jellyfish, :trusted_signing_keys)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"appup_signed" => true} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    test "trusts it alongside a separately configured :trusted_signing_keys entry", ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      {other_public_key, _other_private} = :crypto.generate_key(:eddsa, :ed25519)
+      Application.put_env(:jellyfish, :trusted_signing_keys, [other_public_key])
+
+      Application.put_env(:jellyfish, :test_recipe_provider_result, fn app, v1, v2 ->
+        write_fetched_recipe!(Override.local_path(app, v1, v2), recipe, ctx.private_key)
+        :ok
+      end)
+
+      assert :ok = GenAppup.run(release_name: @app_name)
+
+      assert %{"appup_signed" => true} =
+               "rel/appups/#{@app_name}/jellyfish.json" |> File.read!() |> Jason.decode!()
+    end
+
+    @tag :capture_log
+    test "still fails a signature made with a key the provider does not vouch for", ctx do
+      recipe = """
+      {"#{ctx.version}", [{"0.0.1", [{stop, ['Elixir.Jellyfish']}]}], [{"0.0.1", []}]}.
+      """
+
+      {_other_public, other_private} = :crypto.generate_key(:eddsa, :ed25519)
+
+      Application.put_env(:jellyfish, :test_recipe_provider_result, fn app, v1, v2 ->
+        write_fetched_recipe!(Override.local_path(app, v1, v2), recipe, other_private)
+        :ok
+      end)
+
+      assert {:error, [%Mix.Task.Compiler.Diagnostic{message: message}]} =
+               GenAppup.run(release_name: @app_name)
+
+      assert message =~ "signature_verification_failed"
+      refute File.exists?(ctx.generated)
+    end
   end
 
   describe "appups left by an earlier build" do
