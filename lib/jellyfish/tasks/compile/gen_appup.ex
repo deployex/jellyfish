@@ -31,7 +31,10 @@ defmodule Mix.Tasks.Compile.GenAppup do
 
   # Bump whenever the jellyfish.json field set changes in a way a reader
   # (e.g. DeployEx) would need to branch on.
-  @jellyfish_json_format_version 1
+  #
+  # 2: added generation_method, override_file, and appup_signed, so a reader
+  #    can tell how an appup was produced without parsing the shell output.
+  @jellyfish_json_format_version 2
 
   ### ==========================================================================
   ### Callback function implementation
@@ -246,9 +249,12 @@ defmodule Mix.Tasks.Compile.GenAppup do
     end
   end
 
-  # An appup written by hand for this upgrade is used as it is, see Jellyfish.Releases.Override
+  # An appup written by hand for this upgrade is used as it is, see Jellyfish.Releases.Override.
+  # Lacking one, a configured recipe provider gets a chance to fetch one before anything is
+  # generated - see Jellyfish.Releases.RecipeProvider.
   defp build_appup(app, type, v1, v1_path, v2, v2_path, all_versions) do
     with :none <- Override.find(app, v1, v2),
+         :none <- fetch_recipe(app, v1, v2),
          {:ok, appup} <- Appup.make(app, v1, v2, v1_path, v2_path) do
       write_appup_files!(app, type, v1, v2, {:generated, appup})
       {:ok, %{versions: all_versions, current: v2, appup: true}}
@@ -262,6 +268,43 @@ defmodule Mix.Tasks.Compile.GenAppup do
     end
   end
 
+  # A provider that fetches successfully is looked up again through Override.find/4, so a
+  # recipe it wrote is read, validated and (when signed) verified exactly like one that was
+  # already in the repository - nothing downstream needs to know the difference. A provider
+  # that is not configured, or says it has nothing for this jump, falls through to generation.
+  defp fetch_recipe(app, v1, v2) do
+    case recipe_provider() do
+      nil -> :none
+      provider -> fetch_recipe(provider, app, v1, v2)
+    end
+  end
+
+  defp fetch_recipe(provider, app, v1, v2) do
+    if Code.ensure_loaded?(provider) and function_exported?(provider, :fetch, 3) do
+      case provider.fetch(app, v1, v2) do
+        :ok -> fetch_recipe_result(app, v1, v2)
+        :not_found -> :none
+        {:error, _} = err -> err
+      end
+    else
+      {:error, {:recipe_provider, :not_loaded, provider}}
+    end
+  end
+
+  # A provider that returns :ok is claiming it wrote the override to local_path/3; a :none
+  # here means it did not, which is the exact silent-fallback the override mechanism exists
+  # to prevent (see the moduledoc on Jellyfish.Releases.Override), so it is an error and not
+  # a signal to fall through to generation.
+  defp fetch_recipe_result(app, v1, v2) do
+    case Override.find(app, v1, v2) do
+      {:ok, _} = ok -> ok
+      :none -> {:error, {:recipe_provider, :claimed_ok_but_missing, app}}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp recipe_provider, do: Application.get_env(:jellyfish, :recipe_provider)
+
   defp override_note(%{override: override}),
     do: ", from the override #{Path.relative_to_cwd(override)}"
 
@@ -270,15 +313,26 @@ defmodule Mix.Tasks.Compile.GenAppup do
   defp write_appup_files!(app, type, v1, v2, appup) do
     dir_path = Path.join(["rel", "appups", "#{app}"])
 
+    {generation_method, override_file, appup_signed} =
+      case appup do
+        {:generated, _appup} -> {"static", nil, false}
+        {:override, override} -> {"override", override, Override.appup_signed?(override)}
+      end
+
+    override_file_json = if override_file, do: json_string(override_file), else: "null"
+
     jellyfish_file =
       """
       {
-        "name": "#{app}",
-        "type": "#{type}",
-        "from": "#{v1}",
-        "to": "#{v2}",
+        "name": #{json_string(app)},
+        "type": #{json_string(type)},
+        "from": #{json_string(v1)},
+        "to": #{json_string(v2)},
         "format_version": #{@jellyfish_json_format_version},
-        "generator": "jellyfish/#{jellyfish_version()}"
+        "generator": #{json_string("jellyfish/#{jellyfish_version()}")},
+        "generation_method": #{json_string(generation_method)},
+        "override_file": #{override_file_json},
+        "appup_signed": #{appup_signed}
       }
       """
 
@@ -317,6 +371,18 @@ defmodule Mix.Tasks.Compile.GenAppup do
   defp jellyfish_version do
     ensure_app_loaded!(:jellyfish)
     app_vsn(:jellyfish)
+  end
+
+  # Jason is not a dependency of this library, since the compiler it ships is used by
+  # projects that should not have to add one just for this file to be written.
+  defp json_string(value) do
+    escaped =
+      value
+      |> to_string()
+      |> String.replace("\\", "\\\\")
+      |> String.replace("\"", "\\\"")
+
+    "\"#{escaped}\""
   end
 
   defp read_terms(path) when is_binary(path) do
