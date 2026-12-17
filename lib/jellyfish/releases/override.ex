@@ -175,7 +175,7 @@ defmodule Jellyfish.Releases.Override do
   defp verify_present_signature(path) do
     with {:ok, encoded} <- File.read(path <> ".sig"),
          {:ok, signature} <- Base.decode64(String.trim(encoded)),
-         contents <- File.read!(path),
+         {:ok, contents} <- File.read(path),
          true <- verified_by_any_key?(contents, signature) do
       :ok
     else
@@ -184,11 +184,17 @@ defmodule Jellyfish.Releases.Override do
   end
 
   defp verified_by_any_key?(contents, signature) do
-    Enum.any?(
-      trusted_keys(),
-      &:crypto.verify(:eddsa, :none, contents, signature, [&1, :ed25519])
-    )
+    Enum.any?(trusted_keys(), &verify_with_key?(contents, signature, &1))
   end
+
+  # A key configured by hand, or returned by a provider's signing_keys/0, that is not a
+  # well-formed 32-byte Ed25519 public key would otherwise make :crypto.verify raise,
+  # crashing the build instead of just failing this one check.
+  defp verify_with_key?(contents, signature, key) when is_binary(key) and byte_size(key) == 32 do
+    :crypto.verify(:eddsa, :none, contents, signature, [key, :ed25519])
+  end
+
+  defp verify_with_key?(_contents, _signature, _key), do: false
 
   defp require_signed_overrides?,
     do: Application.get_env(:jellyfish, :require_signed_overrides, false)
